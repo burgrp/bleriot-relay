@@ -7276,7 +7276,7 @@
 			(justify top)
 		)
 	)
-	(gr_text "L ~{OUT} N"
+	(gr_text "L ~{IN} N"
 		(at 87 59.5 270)
 		(layer "F.SilkS")
 		(uuid "bed97a2a-f3bf-4e52-858b-6836f5678f25")
@@ -7288,7 +7288,7 @@
 			(justify top)
 		)
 	)
-	(gr_text "L ~{IN} N"
+	(gr_text "L ~{OUT} N"
 		(at 87 73.5 270)
 		(layer "F.SilkS")
 		(uuid "7ebbe9ac-eb5e-4989-99c2-09e2376b06cf")
