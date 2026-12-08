@@ -27,8 +27,92 @@ const (
 var (
 	oneWireHardware py32OneWireHardware
 	oneWireBus      = onewire.NewMaster(&oneWireHardware)
-	temperatureBus  = ds18b20.NewNetwork(&oneWireBus)
+	temperatureBus  = temperatureAccess{
+		Network: ds18b20.NewNetwork(&oneWireBus),
+		bus:     &oneWireBus,
+	}
 )
+
+// temperatureAccess adds Skip ROM access for the spec.AnyDS18B20 sentinel to
+// the addressed multidrop driver. Both share one 1-Wire bus. The Skip ROM
+// code reuses the bus and CRC routines the multidrop driver already links,
+// because the driver's single-drop Device would add about 1.2 KB of flash.
+type temperatureAccess struct {
+	ds18b20.Network
+	bus onewire.Bus
+}
+
+const (
+	commandSkipROM         = 0xcc
+	commandReadScratchpad  = 0xbe
+	commandWriteScratchpad = 0x4e
+	configuration12Bit     = 0x7f
+	scratchpadSize         = 9
+)
+
+// ConfigureSingle12Bit selects volatile 12-bit resolution of the only sensor.
+func (access *temperatureAccess) ConfigureSingle12Bit() ds18b20.Status {
+	scratchpad, status := access.readSingleScratchpad()
+	if status != ds18b20.StatusOK || scratchpad[4]&0x60 == 0x60 {
+		return status
+	}
+	if status := access.startSingleCommand(commandWriteScratchpad); status != ds18b20.StatusOK {
+		return status
+	}
+	access.bus.SendByte(scratchpad[2])
+	access.bus.SendByte(scratchpad[3])
+	access.bus.SendByte(configuration12Bit)
+	scratchpad, status = access.readSingleScratchpad()
+	if status == ds18b20.StatusOK && scratchpad[4]&0x60 != 0x60 {
+		return ds18b20.StatusConfiguration
+	}
+	return status
+}
+
+// ReadSingleTemperatureRaw reads the only sensor in units of 1/16 degree.
+func (access *temperatureAccess) ReadSingleTemperatureRaw() (int16, ds18b20.Status) {
+	scratchpad, status := access.readSingleScratchpad()
+	if status != ds18b20.StatusOK {
+		return 0, status
+	}
+	raw := int16(uint16(scratchpad[0]) | uint16(scratchpad[1])<<8)
+	if raw < ds18b20.MinimumTemperatureRaw || raw > ds18b20.MaximumTemperatureRaw {
+		return 0, ds18b20.StatusTemperatureRange
+	}
+	return raw, ds18b20.StatusOK
+}
+
+func (access *temperatureAccess) startSingleCommand(command byte) ds18b20.Status {
+	switch access.bus.Reset() {
+	case onewire.ResetPresent:
+	case onewire.ResetNoPresence:
+		return ds18b20.StatusNoPresence
+	default:
+		return ds18b20.StatusBusStuckLow
+	}
+	access.bus.SendByte(commandSkipROM)
+	access.bus.SendByte(command)
+	return ds18b20.StatusOK
+}
+
+func (access *temperatureAccess) readSingleScratchpad() ([scratchpadSize]byte, ds18b20.Status) {
+	var scratchpad [scratchpadSize]byte
+	if status := access.startSingleCommand(commandReadScratchpad); status != ds18b20.StatusOK {
+		return scratchpad, status
+	}
+	allZero := true
+	for index := range scratchpad {
+		scratchpad[index] = access.bus.ReceiveByte()
+		allZero = allZero && scratchpad[index] == 0
+	}
+	if allZero {
+		return scratchpad, ds18b20.StatusInvalidScratchpad
+	}
+	if onewire.CRC8(scratchpad[:scratchpadSize-1]) != scratchpad[scratchpadSize-1] {
+		return scratchpad, ds18b20.StatusScratchpadCRC
+	}
+	return scratchpad, ds18b20.StatusOK
+}
 
 type Device struct {
 	control        controlState
@@ -54,39 +138,46 @@ func Run(provisioning node.Provisioning, config spec.Config) {
 	device.temperatures.init(config)
 	if device.temperatures.count != 0 {
 		initOneWire()
-		for !device.discoverTemperatures() {
-		}
+		device.listTemperatures()
 	}
 
 	if provisioning.OnlineTimeout == 0 {
 		provisioning.OnlineTimeout = spec.OfflineTimeoutSeconds * time.Second
 	}
+	// ModeThermostat and ModeSafetySwitch must keep controlling the output
+	// from temperature alone even if the radio never comes up, so a failed
+	// start no longer ends the firmware in a relay-only offline loop; it
+	// falls through to the same loop below with bleNode left nil.
 	bleNode, err := pan211x.StartNode(provisioning, pinRadioSCK, pinRadioData, pinRadioCS, device)
 	if err != nil {
 		println("failed to start BleRiot node: " + err.Error())
-		device.runOffline()
-		return
 	}
 
+	var heartbeat offlineHeartbeat
 	for {
-		device.control.expireWatchdog(monotonicNanoseconds())
+		now := monotonicNanoseconds()
+		device.control.expireWatchdog(now)
 		device.applyRelay()
-		online, pulse, _ := bleNode.PollWithStatus()
+
+		index, status := device.temperatures.service(&temperatureBus, monotonicNanoseconds)
+		if status != ds18b20.StatusOK {
+			if index >= 0 {
+				println("DS18B20 sensor", index+1, ":", status.String())
+			} else {
+				println("DS18B20 bus:", status.String())
+			}
+		}
+		device.evaluateControl()
+
+		var online, pulse bool
+		if bleNode != nil {
+			online, pulse, _ = bleNode.PollWithStatus()
+		} else {
+			pulse = heartbeat.tick(monotonicNanoseconds())
+		}
 		if err := device.syncStatus(online, pulse); err != nil {
 			halt(device, "failed to update status LED: "+err.Error())
 			return
-		}
-		if device.temperatures.needsDiscovery(monotonicNanoseconds()) {
-			device.discoverTemperatures()
-		} else {
-			index, status := device.temperatures.service(&temperatureBus, monotonicNanoseconds)
-			if status != ds18b20.StatusOK {
-				if index >= 0 {
-					println("DS18B20 sensor", index+1, ":", status.String())
-				} else {
-					println("DS18B20 bus:", status.String())
-				}
-			}
 		}
 	}
 }
@@ -111,7 +202,7 @@ func newDevice(config spec.Config) *Device {
 func (device *Device) Read(tag uint16) (int32, bool) {
 	value, null := device.control.read(tag, monotonicNanoseconds())
 	device.applyRelay()
-	if tag == spec.RegRelay || tag == spec.RegWatchdog {
+	if tag == spec.RegRelay || tag == spec.RegWatchdog || tag == spec.RegSetpoint || tag == spec.RegLimit {
 		return value, null
 	}
 	return device.temperatures.read(tag)
@@ -126,11 +217,40 @@ func (device *Device) applyRelay() {
 	pinRelay.Set(device.control.relay == 0)
 }
 
+// evaluateControl recomputes the relay command for the autonomous modes
+// from the current temperature samples. ModeRelay's command comes solely
+// from register writes and RF status (controlState.write/service), so this
+// is a no-op there.
+func (device *Device) evaluateControl() {
+	switch device.control.mode {
+	case spec.ModeThermostat:
+		device.control.evaluateThermostat(device.temperatures.samples[0], device.temperatures.ready&1 != 0)
+	case spec.ModeSafetySwitch:
+		count := device.temperatures.count
+		device.control.evaluateSafety(device.temperatures.samples[:count], device.temperatures.ready, count)
+	}
+}
+
 func (device *Device) syncStatus(online, pulse bool) error {
 	now := monotonicNanoseconds()
 	device.control.service(online, now)
 	device.applyRelay()
-	return device.writeLED(statusLEDColor(online, pulse, device.control.watchdogExpired(now), device.control.relay != 0))
+	return device.writeLED(device.statusLEDColor(online, pulse, now))
+}
+
+// statusLEDColor picks the LED color for the device's mode. ModeThermostat
+// and ModeSafetySwitch run autonomously and have no use for RF status, so
+// they ignore online and show their own control-loop-derived color instead
+// of ModeRelay's offline/watchdog/relay indication.
+func (device *Device) statusLEDColor(online, pulse bool, now int64) int32 {
+	switch device.control.mode {
+	case spec.ModeThermostat:
+		return thermostatLEDColor(device.temperatures.samples[0], device.control.setpoint, device.control.sensorFault, pulse)
+	case spec.ModeSafetySwitch:
+		return safetyLEDColor(device.control.relay != 0, device.control.sensorFault, pulse)
+	default:
+		return statusLEDColor(online, pulse, device.control.watchdogExpired(now), device.control.relay != 0)
+	}
 }
 
 func (device *Device) writeLED(rgb int32) error {
@@ -151,47 +271,38 @@ func (device *Device) writeLED(rgb int32) error {
 	return nil
 }
 
-func (device *Device) discoverTemperatures() bool {
-	rom, status := device.searcher.Next(&oneWireBus)
-	if status == onewire.SearchFound && rom[0] == ds18b20.FamilyCode {
-		print("DS18B20 ID: [8]byte{")
-		for index, value := range rom {
-			if index > 0 {
-				print(", ")
+// listTemperatures searches the bus once at boot and prints each DS18B20
+// address as a copy-pasteable spec.DS18B20Sensor value. It binds nothing.
+func (device *Device) listTemperatures() {
+	var count uint8
+	for {
+		rom, status := device.searcher.Next(&oneWireBus)
+		if status == onewire.SearchFound {
+			if rom[0] == ds18b20.FamilyCode {
+				if count < 255 {
+					count++
+				}
+				print("DS18B20 ID: spec.DS18B20Sensor{")
+				for index, value := range rom {
+					if index > 0 {
+						print(", ")
+					}
+					print(value)
+				}
+				println("}")
 			}
-			print(value)
+			continue
 		}
-		println("}")
-	}
-	done, count := device.temperatures.observeDiscovery(rom, status, monotonicNanoseconds())
-	if done {
 		device.searcher.Reset()
 		switch {
 		case status != onewire.SearchDone:
 			println("1-Wire discovery failed with status", uint8(status))
 		case count == 0:
 			println("No DS18B20 sensors found")
-		case device.temperatures.ambiguous:
-			println("Multiple DS18B20 sensors found; configure explicit temperature IDs")
+		case device.temperatures.single && count > 1:
+			println("Multiple DS18B20 sensors found; AnyDS18B20 supports exactly one")
 		}
-	}
-	return done
-}
-
-func (device *Device) runOffline() {
-	device.control.relay = 0
-	device.applyRelay()
-	for {
-		if err := device.syncStatus(false, true); err != nil {
-			halt(device, "failed to update offline status: "+err.Error())
-			return
-		}
-		time.Sleep(200 * time.Millisecond)
-		if err := device.syncStatus(false, false); err != nil {
-			halt(device, "failed to update offline status: "+err.Error())
-			return
-		}
-		time.Sleep(800 * time.Millisecond)
+		return
 	}
 }
 

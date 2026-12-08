@@ -19,6 +19,10 @@ func TypeForConfig(config Config) inventory.DeviceType {
 	if err := config.Validate(); err != nil {
 		panic("bleriot-relay: " + err.Error())
 	}
+	outputName := "state"
+	if config.Mode == ModeSafetySwitch {
+		outputName = "alarm"
+	}
 	deviceType := inventory.DeviceType{
 		Name: "bleriot-relay",
 		Chip: Chip,
@@ -42,7 +46,7 @@ func TypeForConfig(config Config) inventory.DeviceType {
 			},
 		},
 		Registers: []inventory.Register{
-			{Tag: RegRelay, Name: "state", Type: inventory.TypeBool},
+			{Tag: RegRelay, Name: outputName, Type: inventory.TypeBool, ReadOnly: config.Mode != ModeRelay},
 		},
 	}
 	if config.WatchdogEnabled {
@@ -57,6 +61,30 @@ func TypeForConfig(config Config) inventory.DeviceType {
 			},
 		})
 	}
+	if config.Mode == ModeThermostat {
+		deviceType.Registers = append(deviceType.Registers, inventory.Register{
+			Tag:        RegSetpoint,
+			Name:       "setpoint",
+			Type:       inventory.TypeFloat,
+			Conversion: setpointConversion(),
+			Metadata: map[string]string{
+				"min":  strconv.Itoa(int(minimumCelsius)),
+				"max":  strconv.Itoa(int(maximumCelsius)),
+				"unit": "\u00b0C",
+			},
+		})
+	}
+
+	if config.Mode == ModeSafetySwitch {
+		deviceType.Registers = append(deviceType.Registers, inventory.Register{
+			Tag:        RegLimit,
+			Name:       "limit",
+			Type:       inventory.TypeFloat,
+			ReadOnly:   true,
+			Conversion: temperatureConversion(),
+			Metadata:   map[string]string{"unit": "\u00b0C"},
+		})
+	}
 
 	count := len(config.DS18B20Sensors)
 	for index, sensor := range config.DS18B20Sensors {
@@ -65,8 +93,8 @@ func TypeForConfig(config Config) inventory.DeviceType {
 			name += "." + strconv.Itoa(index+1)
 		}
 		metadata := map[string]string{"mode": "ds18b20", "unit": "\u00b0C"}
-		if sensor.ID != ([8]byte{}) {
-			metadata["id"] = fmt.Sprintf("%x", sensor.ID)
+		if !sensor.IsAny() {
+			metadata["id"] = fmt.Sprintf("%x", [8]byte(sensor))
 		}
 		deviceType.Registers = append(deviceType.Registers, inventory.Register{
 			Tag:        DS18B20RegisterTag(index),
@@ -85,10 +113,35 @@ func temperatureConversion() inventory.Conversion {
 	result.Encode = nil
 	decode := result.Decode
 	result.Decode = func(raw int32) (any, error) {
-		if raw < int32(ds18b20.MinimumTemperatureRaw) || raw > int32(ds18b20.MaximumTemperatureRaw) {
+		if !ValidTemperatureRaw(raw) {
 			return nil, fmt.Errorf("bleriot-relay: DS18B20 raw temperature %d is outside the device range", raw)
 		}
 		return decode(raw)
+	}
+	return result
+}
+
+// setpointConversion uses the same raw-to-Celsius scale as
+// temperatureConversion and keeps Encode, so the "setpoint" register is
+// writable. Encode rejects a value outside the sensor range, as the firmware does.
+func setpointConversion() inventory.Conversion {
+	result := conversion.Scale(1.0 / ds18b20.RawUnitsPerDegree)
+	decode, encode := result.Decode, result.Encode
+	result.Decode = func(raw int32) (any, error) {
+		if !ValidTemperatureRaw(raw) {
+			return nil, fmt.Errorf("bleriot-relay: setpoint raw value %d is outside the DS18B20 temperature range", raw)
+		}
+		return decode(raw)
+	}
+	result.Encode = func(value any) (int32, error) {
+		raw, err := encode(value)
+		if err != nil {
+			return 0, err
+		}
+		if !ValidTemperatureRaw(raw) {
+			return 0, fmt.Errorf("bleriot-relay: setpoint %v is outside the DS18B20 temperature range", value)
+		}
+		return raw, nil
 	}
 	return result
 }

@@ -10,20 +10,22 @@ import (
 )
 
 type fakeTemperatureNetwork struct {
-	ids            [spec.MaxDS18B20Sensors]ds18b20.ROM
-	samples        [spec.MaxDS18B20Sensors]int16
-	configStatuses [spec.MaxDS18B20Sensors]ds18b20.Status
-	readStatuses   [spec.MaxDS18B20Sensors]ds18b20.Status
-	powerStatus    ds18b20.Status
-	startStatus    ds18b20.Status
-	count          int
-	configCalls    int
-	readCalls      int
-	powerCalls     int
-	startCalls     int
-	now            *int64
-	startLatency   int64
-	readLatency    int64
+	ids               [spec.MaxDS18B20Sensors]ds18b20.ROM
+	samples           [spec.MaxDS18B20Sensors]int16
+	configStatuses    [spec.MaxDS18B20Sensors]ds18b20.Status
+	readStatuses      [spec.MaxDS18B20Sensors]ds18b20.Status
+	powerStatus       ds18b20.Status
+	startStatus       ds18b20.Status
+	count             int
+	configCalls       int
+	readCalls         int
+	singleConfigCalls int
+	singleReadCalls   int
+	powerCalls        int
+	startCalls        int
+	now               *int64
+	startLatency      int64
+	readLatency       int64
 }
 
 func (network *fakeTemperatureNetwork) index(rom ds18b20.ROM) int {
@@ -38,6 +40,17 @@ func (network *fakeTemperatureNetwork) index(rom ds18b20.ROM) int {
 func (network *fakeTemperatureNetwork) Configure12Bit(rom ds18b20.ROM) ds18b20.Status {
 	network.configCalls++
 	return network.configStatuses[network.index(rom)]
+}
+
+func (network *fakeTemperatureNetwork) ConfigureSingle12Bit() ds18b20.Status {
+	network.singleConfigCalls++
+	return network.configStatuses[0]
+}
+
+func (network *fakeTemperatureNetwork) ReadSingleTemperatureRaw() (int16, ds18b20.Status) {
+	network.singleReadCalls++
+	*network.now += network.readLatency
+	return network.samples[0], network.readStatuses[0]
 }
 
 func (network *fakeTemperatureNetwork) RequireExternalPowerAll() ds18b20.Status {
@@ -68,9 +81,9 @@ func temperatureFixture(count int, now *int64) (temperatureState, *fakeTemperatu
 	config := spec.Config{DS18B20Sensors: make([]spec.DS18B20Sensor, count)}
 	network := &fakeTemperatureNetwork{count: count, now: now}
 	for index := range count {
-		id := [8]byte{0x28, byte(index + 1)}
+		id := spec.DS18B20Sensor{0x28, byte(index + 1)}
 		id[7] = onewire.CRC8(id[:7])
-		config.DS18B20Sensors[index].ID = id
+		config.DS18B20Sensors[index] = id
 		network.ids[index] = ds18b20.ROM(id)
 		network.samples[index] = int16(400 + index)
 	}
@@ -326,60 +339,6 @@ func TestWatchdogIsServicedDuringTemperatureConversion(t *testing.T) {
 	}
 }
 
-func TestAutomaticDiscovery(t *testing.T) {
-	now := int64(time.Second)
-	_, network := temperatureFixture(2, &now)
-	first, second := onewire.ROM(network.ids[0]), onewire.ROM(network.ids[1])
-	auto := spec.Config{DS18B20Sensors: []spec.DS18B20Sensor{{}}}
-	t.Run("single and unrelated family", func(t *testing.T) {
-		state := newTemperatures(auto)
-		state.observeDiscovery(onewire.ROM{0x10}, onewire.SearchFound, now)
-		state.observeDiscovery(first, onewire.SearchFound, now)
-		done, count := state.observeDiscovery(onewire.ROM{}, onewire.SearchDone, now)
-		if !done || count != 1 || state.ids[0] != ds18b20.ROM(first) || state.needsDiscovery(now) {
-			t.Fatal("single DS18B20 did not bind independently of unrelated families")
-		}
-	})
-	t.Run("ambiguous", func(t *testing.T) {
-		state := newTemperatures(auto)
-		state.observeDiscovery(first, onewire.SearchFound, now)
-		state.observeDiscovery(second, onewire.SearchFound, now)
-		state.observeDiscovery(onewire.ROM{}, onewire.SearchDone, now)
-		if !state.ambiguous || !state.unbound() || state.needsDiscovery(now+state.interval) {
-			t.Fatal("ambiguous discovery chose an unstable automatic mapping")
-		}
-	})
-	t.Run("missing and retry", func(t *testing.T) {
-		state := newTemperatures(auto)
-		state.observeDiscovery(onewire.ROM{}, onewire.SearchDone, now)
-		if state.needsDiscovery(now+state.interval-1) || !state.needsDiscovery(now+state.interval) {
-			t.Fatal("missing sensor discovery did not honor the retry interval")
-		}
-		state.observeDiscovery(first, onewire.SearchFound, now+state.interval)
-		state.observeDiscovery(onewire.ROM{}, onewire.SearchDone, now+state.interval)
-		if state.unbound() {
-			t.Fatal("sensor connected after boot did not bind")
-		}
-	})
-	t.Run("incomplete search", func(t *testing.T) {
-		state := newTemperatures(auto)
-		state.observeDiscovery(first, onewire.SearchFound, now)
-		state.observeDiscovery(onewire.ROM{}, onewire.SearchCRC, now)
-		if !state.unbound() || state.discoveredCount != 0 {
-			t.Fatal("incomplete search bound an ID or retained discovery state")
-		}
-	})
-	t.Run("explicit mapping stays in inventory order", func(t *testing.T) {
-		state, _ := temperatureFixture(2, &now)
-		state.observeDiscovery(second, onewire.SearchFound, now)
-		state.observeDiscovery(first, onewire.SearchFound, now)
-		state.observeDiscovery(onewire.ROM{}, onewire.SearchDone, now)
-		if state.ids[0] != ds18b20.ROM(first) || state.ids[1] != ds18b20.ROM(second) {
-			t.Fatal("discovery order renumbered explicitly mapped sensors")
-		}
-	})
-}
-
 func TestTemperatureServiceDoesNotAllocate(t *testing.T) {
 	now := int64(time.Second)
 	state, network := temperatureFixture(2, &now)
@@ -389,5 +348,62 @@ func TestTemperatureServiceDoesNotAllocate(t *testing.T) {
 		now += int64(time.Second)
 	}); allocations != 0 {
 		t.Fatalf("steady-state temperature service allocated %v times", allocations)
+	}
+}
+
+func TestAnyDS18B20UsesSkipROMAndSurvivesSensorReplacement(t *testing.T) {
+	now := int64(time.Second)
+	// An unconfigured ROM makes the fake panic if the addressed methods are used.
+	network := &fakeTemperatureNetwork{count: 0, now: &now}
+	network.samples[0] = 400
+	state := newTemperatures(spec.Config{DS18B20Sensors: []spec.DS18B20Sensor{spec.AnyDS18B20}})
+	clock := func() int64 { return now }
+	if !state.single {
+		t.Fatal("AnyDS18B20 must select the Skip ROM path")
+	}
+
+	runCycle := func() {
+		t.Helper()
+		for step := 0; step < 8; step++ {
+			if _, status := state.service(network, clock); status != ds18b20.StatusOK {
+				return
+			}
+			if state.phase == temperatureWaitConversion {
+				now = state.nextAction
+			}
+			if state.phase == temperatureConfigure && state.index == 0 && state.conversionStarted == 0 && step > 0 {
+				return
+			}
+		}
+	}
+	runCycle()
+	if value, null := state.read(spec.RegDS18B20Base); null || value != 400 {
+		t.Fatalf("AnyDS18B20 sample = (%d, %v), want (400, false)", value, null)
+	}
+	if network.singleConfigCalls != 1 || network.singleReadCalls != 1 {
+		t.Fatal("AnyDS18B20 did not use the Skip ROM configuration and read")
+	}
+
+	// The sensor is unplugged: the sample becomes NULL.
+	now = state.nextAction
+	network.readStatuses[0] = ds18b20.StatusNoPresence
+	runCycle()
+	if _, null := state.read(spec.RegDS18B20Base); !null {
+		t.Fatal("missing AnyDS18B20 sensor kept a stale sample")
+	}
+
+	// A different sensor is plugged in: it is configured again without any ID.
+	now = state.nextAction
+	network.readStatuses[0] = ds18b20.StatusOK
+	network.samples[0] = 480
+	configured := network.singleConfigCalls
+	runCycle()
+	now = state.nextAction
+	runCycle()
+	if network.singleConfigCalls == configured {
+		t.Fatal("replacement sensor was not configured again")
+	}
+	if value, null := state.read(spec.RegDS18B20Base); null || value != 480 {
+		t.Fatalf("replacement sample = (%d, %v), want (480, false)", value, null)
 	}
 }

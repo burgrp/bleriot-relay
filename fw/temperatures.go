@@ -4,15 +4,18 @@ import (
 	"time"
 
 	"github.com/burgrp/bleriot-relay/fw/spec"
-	"github.com/burgrp/tinygo-drivers/onewire"
 	"github.com/burgrp/tinygo-drivers/onewire/ds18b20"
 )
 
+// The Single methods address the only sensor on the bus with Skip ROM, which
+// is how spec.AnyDS18B20 is read.
 type temperatureNetwork interface {
 	Configure12Bit(ds18b20.ROM) ds18b20.Status
+	ConfigureSingle12Bit() ds18b20.Status
 	RequireExternalPowerAll() ds18b20.Status
 	StartConversionAll() ds18b20.Status
 	ReadTemperatureRaw(ds18b20.ROM) (int16, ds18b20.Status)
+	ReadSingleTemperatureRaw() (int16, ds18b20.Status)
 }
 
 type temperaturePhase uint8
@@ -32,20 +35,19 @@ type temperatureState struct {
 	nextAction        int64
 	conversionStarted int64
 	interval          int64
-	discoveredFirst   ds18b20.ROM
-	discoveredCount   uint8
 	count             uint8
 	index             uint8
 	phase             temperaturePhase
-	ambiguous         bool
+	single            bool
 }
 
 func (state *temperatureState) init(config spec.Config) {
 	config = config.Normalized()
 	state.count = uint8(len(config.DS18B20Sensors))
 	state.interval = int64(config.SampleIntervalMilliseconds) * int64(time.Millisecond)
+	state.single = state.count == 1 && config.DS18B20Sensors[0].IsAny()
 	for index, sensor := range config.DS18B20Sensors {
-		state.ids[index] = ds18b20.ROM(sensor.ID)
+		state.ids[index] = ds18b20.ROM(sensor)
 	}
 }
 
@@ -60,49 +62,11 @@ func (state *temperatureState) read(tag uint16) (int32, bool) {
 	return state.samples[index], false
 }
 
-func (state *temperatureState) unbound() bool {
-	return state.count == 1 && state.ids[0] == (ds18b20.ROM{})
-}
-
-func (state *temperatureState) needsDiscovery(now int64) bool {
-	return state.unbound() && !state.ambiguous && now >= state.nextAction
-}
-
-func (state *temperatureState) observeDiscovery(rom onewire.ROM, status onewire.SearchStatus, now int64) (done bool, count uint8) {
-	if status == onewire.SearchFound {
-		if rom[0] == ds18b20.FamilyCode {
-			if state.discoveredCount == 0 {
-				state.discoveredFirst = ds18b20.ROM(rom)
-			}
-			if state.discoveredCount < 255 {
-				state.discoveredCount++
-			}
-		}
-		return false, state.discoveredCount
-	}
-
-	count = state.discoveredCount
-	if status == onewire.SearchDone && state.unbound() {
-		if count == 1 {
-			state.ids[0] = state.discoveredFirst
-		} else if count > 1 {
-			state.ambiguous = true
-		}
-	}
-	state.discoveredCount = 0
-	state.discoveredFirst = ds18b20.ROM{}
-	state.nextAction = now
-	if status != onewire.SearchDone || state.unbound() {
-		state.nextAction += state.interval
-	}
-	return true, count
-}
-
 // Each call performs at most one addressed sensor operation, allowing the
 // caller to service RF, watchdog, and LED status between sensors.
 func (state *temperatureState) service(network temperatureNetwork, clock func() int64) (sensor int, status ds18b20.Status) {
 	now := clock()
-	if state.count == 0 || state.unbound() || now < state.nextAction {
+	if state.count == 0 || now < state.nextAction {
 		return -1, ds18b20.StatusOK
 	}
 
@@ -119,7 +83,11 @@ func (state *temperatureState) service(network temperatureNetwork, clock func() 
 		if state.configured&mask != 0 {
 			return -1, ds18b20.StatusOK
 		}
-		status = network.Configure12Bit(state.ids[index])
+		if state.single {
+			status = network.ConfigureSingle12Bit()
+		} else {
+			status = network.Configure12Bit(state.ids[index])
+		}
 		if status == ds18b20.StatusOK {
 			state.configured |= mask
 		} else {
@@ -165,7 +133,12 @@ func (state *temperatureState) service(network temperatureNetwork, clock func() 
 			state.ready &^= mask
 			return -1, ds18b20.StatusOK
 		}
-		sample, status := network.ReadTemperatureRaw(state.ids[index])
+		var sample int16
+		if state.single {
+			sample, status = network.ReadSingleTemperatureRaw()
+		} else {
+			sample, status = network.ReadTemperatureRaw(state.ids[index])
+		}
 		if status == ds18b20.StatusOK {
 			state.samples[index] = int32(sample)
 			state.ready |= mask

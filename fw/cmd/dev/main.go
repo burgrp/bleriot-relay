@@ -14,7 +14,7 @@ import (
 var relayConfig = spec.Config{
 	WatchdogEnabled:            true,
 	SampleIntervalMilliseconds: 1000,
-	DS18B20Sensors:             []spec.DS18B20Sensor{{}},
+	DS18B20Sensors:             []spec.DS18B20Sensor{spec.AnyDS18B20},
 }
 
 func main() {
