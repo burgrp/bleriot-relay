@@ -3,6 +3,7 @@
 package relay
 
 import (
+	"image/color"
 	"machine"
 	"time"
 
@@ -34,7 +35,7 @@ type Device struct {
 	temperatures   temperatureState
 	searcher       onewire.Searcher
 	led            ws2812.Device
-	ledBytes       [3]byte
+	ledColors      [1]color.RGBA
 	ledRGB         int32
 	ledInitialized bool
 }
@@ -136,8 +137,13 @@ func (device *Device) writeLED(rgb int32) error {
 	if device.ledInitialized && rgb == device.ledRGB {
 		return nil
 	}
-	device.ledBytes = [3]byte{byte(rgb >> 16), byte(rgb >> 8), byte(rgb)}
-	if _, err := device.led.Write(device.ledBytes[:]); err != nil {
+	device.ledColors[0] = color.RGBA{
+		R: byte(rgb >> 16),
+		G: byte(rgb >> 8),
+		B: byte(rgb),
+		A: 255,
+	}
+	if err := device.led.WriteColors(device.ledColors[:]); err != nil {
 		return err
 	}
 	device.ledRGB = rgb

@@ -107,8 +107,10 @@ offline heartbeat.
 | Online, watchdog disabled or armed, relay on | Steady green `0x00ff10` |
 
 The heartbeat comes from BleRiot's status phase. Colors match CPG, with
-REG6's global brightness limit of 128/255. RF offline has priority over
-watchdog expiry. Temperature faults do not change the output or its LED status.
+REG6's global brightness limit of 128/255.
+The firmware uses `WriteColors` to send GRB (green, red, blue) data and apply
+the brightness limit. RF offline has priority over watchdog expiry.
+Temperature faults do not change the output or its LED status.
 
 ## Firmware Configuration
 
